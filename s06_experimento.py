@@ -1,13 +1,20 @@
 # DECLARACIÓN DE USO DE IA
 # Herramienta: Gemini
-# Para qué la usamos: Adaptar la plantilla de estructura y metadatos al caso de Brisa Gestión Energética, verificar la auditoría inicial de columnas y estructurar la reserva temporal de prueba.
-# Qué cambiamos o rechazamos, y por qué: Eliminamos dependencias gráficas innecesarias (matplotlib) y sustituimos el alcance de Atiende+ por las condiciones reales de predicción a las 20:00 del día anterior.
+# Para qué la usamos: Adaptar la plantilla de estructura y metadatos al caso de Brisa Gestión Energética, verificar la auditoría inicial de columnas, estructurar la reserva temporal de prueba y añadir el pipeline de preprocesamiento y validación temporal en desarrollo.
+# Qué cambiamos o rechazamos, y por qué: Eliminamos dependencias gráficas innecesarias (matplotlib), sustituimos el alcance de Atiende+ por las condiciones reales de predicción a las 20:00 del día anterior y construimos pliegues temporales por fechas únicas para no dividir un mismo día entre entrenamiento y validación.
 
 from pathlib import Path
 import argparse
 
 import numpy as np
 import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import Ridge
+from sklearn.model_selection import TimeSeriesSplit, cross_validate
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
 
 
 # ---------------------------------------------------------------------
@@ -20,6 +27,7 @@ CSV_POR_DEFECTO = CARPETA_SCRIPT / "consumo_edificios_brisa.csv"
 
 # Reservamos el último trimestre de 2025 como prueba final (3 meses futuros)
 FECHA_CORTE_TEST = "2025-10-01"
+N_PLIEGUES_VALIDACION = 5
 
 METADATOS_ESTUDIO = {
     "Dataset": "consumo_edificios_brisa.csv",
@@ -168,19 +176,174 @@ def reservar_test(df: pd.DataFrame, fecha_corte: str) -> tuple[pd.DataFrame, pd.
 
 
 # ---------------------------------------------------------------------
+# 5. PREPROCESAMIENTO Y VALIDACIÓN TEMPORAL EN DESARROLLO
+# ---------------------------------------------------------------------
+
+def construir_preprocesador() -> ColumnTransformer:
+    cols_numericas = [
+        "superficie_m2",
+        "ocupacion_prevista_pct",
+        "temp_prevista_max",
+        "temp_prevista_min",
+        "consumo_hace_7_dias_kwh",
+        "consumo_dia_anterior_kwh",
+    ]
+    cols_nominales = ["id_edificio", "dia_semana", "tipo_edificio"]
+    cols_ordinales = ["certificacion_energetica"]
+    cols_binarias = ["festivo"]
+
+    pipe_numerico = Pipeline(
+        steps=[
+            ("imputador", SimpleImputer(strategy="median", add_indicator=True)),
+            ("escalador", StandardScaler()),
+        ]
+    )
+
+    pipe_nominal = Pipeline(
+        steps=[
+            ("imputador", SimpleImputer(strategy="constant", fill_value="No registrado")),
+            ("codificador", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+        ]
+    )
+
+    pipe_ordinal = Pipeline(
+        steps=[
+            ("imputador", SimpleImputer(strategy="constant", fill_value="Desconocida")),
+            (
+                "codificador",
+                OrdinalEncoder(
+                    categories=[["A", "B", "C", "D", "E", "F", "G"]],
+                    handle_unknown="use_encoded_value",
+                    unknown_value=-1,
+                ),
+            ),
+            ("escalador", StandardScaler()),
+        ]
+    )
+
+    pipe_binario = Pipeline(
+        steps=[
+            ("imputador", SimpleImputer(strategy="most_frequent")),
+        ]
+    )
+
+    return ColumnTransformer(
+        transformers=[
+            ("numericas", pipe_numerico, cols_numericas),
+            ("nominales", pipe_nominal, cols_nominales),
+            ("ordinal", pipe_ordinal, cols_ordinales),
+            ("binarias", pipe_binario, cols_binarias),
+        ],
+        remainder="drop",
+    )
+
+
+def generar_pliegues_temporales(
+    df_desarrollo: pd.DataFrame, n_splits: int = N_PLIEGUES_VALIDACION
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    # Dividimos sobre fechas únicas ordenadas para no repartir distintos edificios del mismo día
+    fechas_unicas = np.sort(df_desarrollo[COLUMNA_TEMPORAL].unique())
+    tscv = TimeSeriesSplit(n_splits=n_splits)
+
+    pliegues = []
+    for idx_f_train, idx_f_val in tscv.split(fechas_unicas):
+        fechas_train = set(fechas_unicas[idx_f_train])
+        fechas_val = set(fechas_unicas[idx_f_val])
+
+        idx_train = df_desarrollo.index[df_desarrollo[COLUMNA_TEMPORAL].isin(fechas_train)].to_numpy()
+        idx_val = df_desarrollo.index[df_desarrollo[COLUMNA_TEMPORAL].isin(fechas_val)].to_numpy()
+        pliegues.append((idx_train, idx_val))
+
+    return pliegues
+
+
+def validar_en_desarrollo(
+    df_desarrollo: pd.DataFrame, n_splits: int = N_PLIEGUES_VALIDACION
+) -> dict[str, np.ndarray]:
+    X_dev = df_desarrollo[COLUMNAS_ENTRADAS]
+    y_dev = df_desarrollo[COLUMNA_OBJETIVO]
+
+    pliegues = generar_pliegues_temporales(df_desarrollo, n_splits=n_splits)
+
+    print(f"\n=== 5. VALIDACIÓN TEMPORAL EN DESARROLLO ({n_splits} BLOQUES CRECIENTES) ===")
+    for i, (idx_tr, idx_va) in enumerate(pliegues, start=1):
+        f_tr_ini = df_desarrollo.loc[idx_tr, COLUMNA_TEMPORAL].min().date()
+        f_tr_fin = df_desarrollo.loc[idx_tr, COLUMNA_TEMPORAL].max().date()
+        f_va_ini = df_desarrollo.loc[idx_va, COLUMNA_TEMPORAL].min().date()
+        f_va_fin = df_desarrollo.loc[idx_va, COLUMNA_TEMPORAL].max().date()
+        print(
+            f"- Pliegue {i}: Train [{f_tr_ini} a {f_tr_fin}] ({len(idx_tr):,} filas) | "
+            f"Validación [{f_va_ini} a {f_va_fin}] ({len(idx_va):,} filas)"
+        )
+
+    pipeline_baseline = Pipeline(
+        steps=[
+            ("preprocesador", construir_preprocesador()),
+            ("modelo", DummyRegressor(strategy="median")),
+        ]
+    )
+
+    pipeline_ridge = Pipeline(
+        steps=[
+            ("preprocesador", construir_preprocesador()),
+            ("modelo", Ridge(alpha=1.0)),
+        ]
+    )
+
+    res_base = cross_validate(
+        pipeline_baseline,
+        X_dev,
+        y_dev,
+        cv=pliegues,
+        scoring="neg_mean_absolute_error",
+        return_train_score=False,
+    )
+    res_modelo = cross_validate(
+        pipeline_ridge,
+        X_dev,
+        y_dev,
+        cv=pliegues,
+        scoring="neg_mean_absolute_error",
+        return_train_score=False,
+    )
+
+    # Recuperamos el MAE en positivo (kWh)
+    mae_base = -res_base["test_score"]
+    mae_modelo = -res_modelo["test_score"]
+
+    print("\nResultados por pliegue (MAE en kWh, menor es mejor):")
+    for i, (mb, mm) in enumerate(zip(mae_base, mae_modelo), start=1):
+        mejora = mb - mm
+        print(f"  Pliegue {i}: Baseline = {mb:.2f} kWh | Ridge = {mm:.2f} kWh | Mejora = {mejora:+.2f} kWh")
+
+    print("\nResumen de validación:")
+    print(
+        f"  * Baseline (Dummy median): media = {mae_base.mean():.2f} kWh | "
+        f"std (ddof=0) = {mae_base.std():.2f} kWh | rango = [{mae_base.min():.2f}, {mae_base.max():.2f}]"
+    )
+    print(
+        f"  * Modelo (Ridge alpha=1.0): media = {mae_modelo.mean():.2f} kWh | "
+        f"std (ddof=0) = {mae_modelo.std():.2f} kWh | rango = [{mae_modelo.min():.2f}, {mae_modelo.max():.2f}]"
+    )
+
+    return {"baseline": mae_base, "ridge": mae_modelo}
+
+
+# ---------------------------------------------------------------------
 # EJECUCIÓN PRINCIPAL
 # ---------------------------------------------------------------------
 
 def main() -> None:
-    df = cargar_y_auditar(CSV_POR_DEFECTO)    
+    df = cargar_y_auditar(CSV_POR_DEFECTO)
     verificar_auditoria_columnas()
     df_desarrollo, df_test = reservar_test(df, FECHA_CORTE_TEST)
 
-    # Comprobación rápida de que X_dev e y_dev tienen las dimensiones esperadas
     X_dev = df_desarrollo[COLUMNAS_ENTRADAS]
     y_dev = df_desarrollo[COLUMNA_OBJETIVO]
     print(f"\nMatrices de desarrollo listas -> X_dev: {X_dev.shape} | y_dev: {y_dev.shape}")
-    print("Conjunto test protegido en memoria sin explorar.")
+
+    validar_en_desarrollo(df_desarrollo, n_splits=N_PLIEGUES_VALIDACION)
+    print("\nConjunto test protegido en memoria sin explorar.")
 
 
 if __name__ == "__main__":
