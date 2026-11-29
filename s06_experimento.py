@@ -118,6 +118,7 @@ EXCLUSIONES_CON_MOTIVO = {
     "referencia_catastral": "Identificador catastral redundante con id_edificio e innecesario para generalizar.",
     "id_registro": "Identificador técnico de consolidación de fila sin señal predictiva.",
     "fecha": "Variable de control temporal para ordenar y particionar (no entra como texto crudo al estimador).",
+    "consumo_dia_anterior_kwh" : "Variable que choca y supera el límite de hora diario a las 20:00",
 }
 
 COLUMNAS_ENTRADAS = [
@@ -131,7 +132,6 @@ COLUMNAS_ENTRADAS = [
     "temp_prevista_max",
     "temp_prevista_min",
     "consumo_hace_7_dias_kwh",
-    "consumo_dia_anterior_kwh",
 ]
 
 
@@ -186,7 +186,6 @@ def construir_preprocesador() -> ColumnTransformer:
         "temp_prevista_max",
         "temp_prevista_min",
         "consumo_hace_7_dias_kwh",
-        "consumo_dia_anterior_kwh",
     ]
     cols_nominales = ["id_edificio", "dia_semana", "tipo_edificio"]
     cols_ordinales = ["certificacion_energetica"]
