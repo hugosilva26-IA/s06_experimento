@@ -3,17 +3,31 @@
 # Para qué la usamos: Adaptar la plantilla de estructura y metadatos al caso de Brisa Gestión Energética, verificar la auditoría inicial de columnas, estructurar la reserva temporal de prueba y añadir el pipeline de preprocesamiento y validación temporal en desarrollo.
 # Qué cambiamos o rechazamos, y por qué: Eliminamos dependencias gráficas innecesarias (matplotlib), sustituimos el alcance de Atiende+ por las condiciones reales de predicción a las 20:00 del día anterior y construimos pliegues temporales por fechas únicas para no dividir un mismo día entre entrenamiento y validación.
 
+# Path permite construir rutas a archivos sin depender de cómo se escriben las barras.
 from pathlib import Path
+# argparse serviría para aceptar opciones al ejecutar el script; aquí se importa, aunque no se usa.
 import argparse
 
+# numpy aporta operaciones y tipos numéricos, incluidos los índices que usan los pliegues.
 import numpy as np
+# pandas se encarga de leer y manejar la tabla de datos.
 import pandas as pd
+# ColumnTransformer aplica tratamientos distintos a grupos distintos de columnas.
 from sklearn.compose import ColumnTransformer
+# DummyRegressor crea una referencia sencilla con la que comparar el modelo real.
 from sklearn.dummy import DummyRegressor
+# SimpleImputer rellena los valores que faltan.
 from sklearn.impute import SimpleImputer
+# Ridge es el modelo de regresión que se evaluará.
 from sklearn.linear_model import Ridge
+# TimeSeriesSplit separa los datos respetando el orden temporal.
+# cross_validate evalúa un pipeline en varios pliegues.
 from sklearn.model_selection import TimeSeriesSplit, cross_validate
+# Pipeline encadena pasos de preparación y modelo para que se ajusten juntos.
 from sklearn.pipeline import Pipeline
+# OneHotEncoder transforma categorías sin orden en indicadores numéricos.
+# OrdinalEncoder transforma categorías ordenadas en números.
+# StandardScaler centra y escala valores numéricos.
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
 
 
@@ -21,12 +35,14 @@ from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
 # 1. CONFIGURACIÓN Y METADATOS DEL ALCANCE DEL EXPERIMENTO
 # ---------------------------------------------------------------------
 
-RANDOM_STATE = 42
+# Carpeta donde vive este archivo .py.
 CARPETA_SCRIPT = Path(__file__).resolve().parent
+# Si no se indica otra ruta, se busca el CSV junto al script.
 CSV_POR_DEFECTO = CARPETA_SCRIPT / "consumo_edificios_brisa.csv"
 
-# Reservamos el último trimestre de 2025 como prueba final (3 meses futuros)
+# Fecha a partir de la que se reserva el último trimestre de 2025 como prueba final.
 FECHA_CORTE_TEST = "2025-10-01"
+# Número de bloques temporales que se usarán para validar el desarrollo.
 N_PLIEGUES_VALIDACION = 5
 
 METADATOS_ESTUDIO = {
@@ -45,9 +61,13 @@ METADATOS_ESTUDIO = {
     ),
 }
 
+# Nombre de la columna que el modelo debe aprender a predecir.
 COLUMNA_OBJETIVO = "consumo_kwh"
+# Columna con la fecha de cada observación; se usa para ordenar y separar en el tiempo.
 COLUMNA_TEMPORAL = "fecha"
 
+# Columnas que el CSV debe contener. Si falta alguna o aparece una inesperada,
+# la auditoría detendrá el programa para evitar trabajar con un archivo distinto.
 COLUMNAS_ESENCIALES = {
     "id_registro",
     "id_edificio",
@@ -75,34 +95,43 @@ COLUMNAS_ESENCIALES = {
 # ---------------------------------------------------------------------
 
 def cargar_y_auditar(ruta_csv: Path) -> pd.DataFrame:
+    # Comprueba que el archivo exista antes de intentar leerlo.
     if not ruta_csv.exists():
         raise FileNotFoundError(f"No se encuentra el CSV en: {ruta_csv}")
 
+    # Lee el CSV y lo guarda en una tabla de pandas llamada DataFrame.
     df = pd.read_csv(ruta_csv)
 
+    # Compara las columnas reales con las obligatorias.
     faltantes = COLUMNAS_ESENCIALES - set(df.columns)
     sobrantes = set(df.columns) - COLUMNAS_ESENCIALES
+    # Exige que el esquema coincida exactamente con el esperado.
     if faltantes or sobrantes:
         raise ValueError(
             f"Esquema inesperado. Faltan: {sorted(faltantes)} | Sobran: {sorted(sobrantes)}"
         )
 
+    # Convierte la fecha de texto a un tipo de fecha que pandas puede ordenar y comparar.
     df[COLUMNA_TEMPORAL] = pd.to_datetime(df[COLUMNA_TEMPORAL], format="%Y-%m-%d")
-    # Ordenamos cronológicamente desde la carga porque el archivo original viene desordenado
+    # Ordena por fecha y edificio; así las filas quedan en orden temporal estable.
     df = df.sort_values([COLUMNA_TEMPORAL, "id_edificio"]).reset_index(drop=True)
 
+    # Imprime el propósito y las condiciones del experimento para dejar constancia.
     print("=== 1. METADATOS DEL EXPERIMENTO ===")
     for clave, valor in METADATOS_ESTUDIO.items():
         print(f"- {clave}: {valor}")
 
+    # Resume el tamaño, el periodo y cuántos edificios aparecen.
     print("\n=== 2. AUDITORÍA ESTRUCTURAL DEL ARCHIVO ===")
     print(f"Filas totales: {len(df):,} | Columnas: {df.shape[1]}")
     print(f"Rango de fechas: {df[COLUMNA_TEMPORAL].min().date()} a {df[COLUMNA_TEMPORAL].max().date()}")
     print(f"Edificios únicos: {df['id_edificio'].nunique()}")
     print("\nAusencias por columna (dataset completo antes de particionar):")
+    # Cuenta los valores vacíos de cada columna y solo muestra las columnas con ausencias.
     nulos = df.isna().sum()
     print(nulos[nulos > 0].to_string())
 
+    # Devuelve la tabla ya leída, validada y ordenada.
     return df
 
 
@@ -110,6 +139,8 @@ def cargar_y_auditar(ruta_csv: Path) -> pd.DataFrame:
 # 3. EXCLUSIONES Y MOTIVO (DISPONIBILIDAD A LAS 20:00 Y PRIVACIDAD)
 # ---------------------------------------------------------------------
 
+# Variables que se excluyen de las entradas y la razón de cada exclusión.
+# Algunas se apartan por no estar disponibles a la hora de predecir y otras por privacidad.
 EXCLUSIONES_CON_MOTIVO = {
     "consumo_kwh": "Variable objetivo (y); se registra a las 23:59 de la jornada objetivo.",
     "temp_real_media": "Fuga de información: se registra al finalizar la jornada objetivo; no existe a las 20:00 del día anterior.",
@@ -121,6 +152,7 @@ EXCLUSIONES_CON_MOTIVO = {
     "consumo_dia_anterior_kwh" : "Variable que choca y supera el límite de hora diario a las 20:00",
 }
 
+# Variables que sí se entregarán al modelo como información de entrada (X).
 COLUMNAS_ENTRADAS = [
     "id_edificio",
     "dia_semana",
@@ -136,11 +168,13 @@ COLUMNAS_ENTRADAS = [
 
 
 def verificar_auditoria_columnas() -> None:
-    # Garantiza que las 18 columnas están clasificadas explícitamente sin omisiones
+    # Une las entradas y las excluidas: entre ambas listas deben cubrir todas las columnas.
     clasificadas = set(COLUMNAS_ENTRADAS) | set(EXCLUSIONES_CON_MOTIVO.keys())
+    # Si la unión no coincide con el esquema, alguna variable quedó sin decidir.
     if clasificadas != COLUMNAS_ESENCIALES:
         raise AssertionError("Existen columnas sin clasificar entre entradas y exclusiones.")
 
+    # Muestra qué variables se conservan como entradas y cuáles se apartan.
     print("\n=== 3. AUDITORÍA DE VARIABLES (DISPONIBILIDAD A LAS 20:00) ===")
     print(f"Columnas conservadas como entradas X ({len(COLUMNAS_ENTRADAS)}):")
     for col in COLUMNAS_ENTRADAS:
@@ -156,10 +190,14 @@ def verificar_auditoria_columnas() -> None:
 # ---------------------------------------------------------------------
 
 def reservar_test(df: pd.DataFrame, fecha_corte: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    # Convierte el texto de corte en una fecha comparable con la columna fecha.
     corte = pd.Timestamp(fecha_corte)
+    # Las filas anteriores al corte se usan para desarrollar y validar modelos.
     df_desarrollo = df[df[COLUMNA_TEMPORAL] < corte].copy().reset_index(drop=True)
+    # Las filas desde el corte en adelante quedan reservadas para la prueba final.
     df_test = df[df[COLUMNA_TEMPORAL] >= corte].copy().reset_index(drop=True)
 
+    # Informa del criterio y del contenido de cada parte sin calcular métricas sobre test.
     print("\n=== 4. RESERVA DEL CONJUNTO DE PRUEBA (CERRADO HASTA EL FINAL) ===")
     print(f"Criterio de corte temporal: {COLUMNA_TEMPORAL} >= {fecha_corte}")
     print(
@@ -172,6 +210,7 @@ def reservar_test(df: pd.DataFrame, fecha_corte: str) -> tuple[pd.DataFrame, pd.
         f"{df_test[COLUMNA_TEMPORAL].min().date()} a {df_test[COLUMNA_TEMPORAL].max().date()} | "
         f"{df_test['id_edificio'].nunique()} edificios"
     )
+    # Devuelve las dos tablas separadas; test se conserva aparte.
     return df_desarrollo, df_test
 
 
@@ -180,6 +219,7 @@ def reservar_test(df: pd.DataFrame, fecha_corte: str) -> tuple[pd.DataFrame, pd.
 # ---------------------------------------------------------------------
 
 def construir_preprocesador() -> ColumnTransformer:
+    # Separa las entradas numéricas para aplicarles imputación y escalado.
     cols_numericas = [
         "superficie_m2",
         "ocupacion_prevista_pct",
@@ -187,10 +227,15 @@ def construir_preprocesador() -> ColumnTransformer:
         "temp_prevista_min",
         "consumo_hace_7_dias_kwh",
     ]
+    # Categorías sin orden: sus valores no significan que uno sea mayor que otro.
     cols_nominales = ["id_edificio", "dia_semana", "tipo_edificio"]
+    # Categoría con orden natural definido, de A a G.
     cols_ordinales = ["certificacion_energetica"]
+    # Variable de dos opciones que se tratará como indicador.
     cols_binarias = ["festivo"]
 
+    # Para cada variable numérica, rellena ausencias con la mediana y deja una marca
+    # que indica si el valor original estaba ausente; luego estandariza la columna.
     pipe_numerico = Pipeline(
         steps=[
             ("imputador", SimpleImputer(strategy="median", add_indicator=True)),
@@ -198,6 +243,8 @@ def construir_preprocesador() -> ColumnTransformer:
         ]
     )
 
+    # Rellena categorías ausentes con una etiqueta y crea una columna por categoría.
+    # Si en validación aparece una categoría nueva, la ignora en vez de fallar.
     pipe_nominal = Pipeline(
         steps=[
             ("imputador", SimpleImputer(strategy="constant", fill_value="No registrado")),
@@ -205,6 +252,9 @@ def construir_preprocesador() -> ColumnTransformer:
         ]
     )
 
+    # Para la certificación, conserva el orden A < B < ... < G.
+    # Los valores ausentes se etiquetan y cualquier categoría desconocida recibe -1.
+    # Después se escalan los números resultantes.
     pipe_ordinal = Pipeline(
         steps=[
             ("imputador", SimpleImputer(strategy="constant", fill_value="Desconocida")),
@@ -220,12 +270,14 @@ def construir_preprocesador() -> ColumnTransformer:
         ]
     )
 
+    # Completa festivo con la opción que más aparece en los datos de entrenamiento.
     pipe_binario = Pipeline(
         steps=[
             ("imputador", SimpleImputer(strategy="most_frequent")),
         ]
     )
 
+    # Agrupa los cuatro tratamientos y los aplica solo a sus columnas indicadas.
     return ColumnTransformer(
         transformers=[
             ("numericas", pipe_numerico, cols_numericas),
@@ -233,6 +285,7 @@ def construir_preprocesador() -> ColumnTransformer:
             ("ordinal", pipe_ordinal, cols_ordinales),
             ("binarias", pipe_binario, cols_binarias),
         ],
+        # Descarta cualquier columna que no figure en uno de los grupos anteriores.
         remainder="drop",
     )
 
@@ -240,30 +293,41 @@ def construir_preprocesador() -> ColumnTransformer:
 def generar_pliegues_temporales(
     df_desarrollo: pd.DataFrame, n_splits: int = N_PLIEGUES_VALIDACION
 ) -> list[tuple[np.ndarray, np.ndarray]]:
-    # Dividimos sobre fechas únicas ordenadas para no repartir distintos edificios del mismo día
+    # Usa fechas únicas para que todos los edificios de un mismo día queden juntos.
     fechas_unicas = np.sort(df_desarrollo[COLUMNA_TEMPORAL].unique())
+    # Prepara una validación de avance temporal con el número de divisiones solicitado.
     tscv = TimeSeriesSplit(n_splits=n_splits)
 
+    # Aquí se guardarán los índices de filas de entrenamiento y validación de cada bloque.
     pliegues = []
+    # Cada iteración devuelve posiciones de fechas, no todavía posiciones de filas.
     for idx_f_train, idx_f_val in tscv.split(fechas_unicas):
+        # Traduce las posiciones a las fechas correspondientes.
         fechas_train = set(fechas_unicas[idx_f_train])
         fechas_val = set(fechas_unicas[idx_f_val])
 
+        # Busca todas las filas cuyos días pertenecen al entrenamiento o a validación.
         idx_train = df_desarrollo.index[df_desarrollo[COLUMNA_TEMPORAL].isin(fechas_train)].to_numpy()
         idx_val = df_desarrollo.index[df_desarrollo[COLUMNA_TEMPORAL].isin(fechas_val)].to_numpy()
+        # Guarda el par de índices para que cross_validate pueda reutilizarlo.
         pliegues.append((idx_train, idx_val))
 
+    # Devuelve todos los pliegues temporales ya expresados como índices de filas.
     return pliegues
 
 
 def validar_en_desarrollo(
     df_desarrollo: pd.DataFrame, n_splits: int = N_PLIEGUES_VALIDACION
 ) -> dict[str, np.ndarray]:
+    # X contiene solo las variables de entrada elegidas en la auditoría.
     X_dev = df_desarrollo[COLUMNAS_ENTRADAS]
+    # y contiene la respuesta correcta que intentará predecir el modelo.
     y_dev = df_desarrollo[COLUMNA_OBJETIVO]
 
+    # Construye los índices para validar siempre con fechas posteriores al entrenamiento.
     pliegues = generar_pliegues_temporales(df_desarrollo, n_splits=n_splits)
 
+    # Muestra el intervalo temporal y número de filas de cada bloque.
     print(f"\n=== 5. VALIDACIÓN TEMPORAL EN DESARROLLO ({n_splits} BLOQUES CRECIENTES) ===")
     for i, (idx_tr, idx_va) in enumerate(pliegues, start=1):
         f_tr_ini = df_desarrollo.loc[idx_tr, COLUMNA_TEMPORAL].min().date()
@@ -275,6 +339,8 @@ def validar_en_desarrollo(
             f"Validación [{f_va_ini} a {f_va_fin}] ({len(idx_va):,} filas)"
         )
 
+    # Baseline: predice siempre la mediana del consumo observado en su entrenamiento.
+    # Es un punto de comparación sencillo, no un modelo que use las entradas.
     pipeline_baseline = Pipeline(
         steps=[
             ("preprocesador", construir_preprocesador()),
@@ -282,6 +348,7 @@ def validar_en_desarrollo(
         ]
     )
 
+    # Modelo evaluado: primero prepara las entradas y después ajusta una regresión Ridge.
     pipeline_ridge = Pipeline(
         steps=[
             ("preprocesador", construir_preprocesador()),
@@ -289,6 +356,8 @@ def validar_en_desarrollo(
         ]
     )
 
+    # Evalúa el baseline en cada pliegue con el error absoluto medio.
+    # sklearn expresa los errores como negativos porque su convención es maximizar puntuaciones.
     res_base = cross_validate(
         pipeline_baseline,
         X_dev,
@@ -297,6 +366,7 @@ def validar_en_desarrollo(
         scoring="neg_mean_absolute_error",
         return_train_score=False,
     )
+    # Repite la evaluación con Ridge y los mismos pliegues para comparar justamente.
     res_modelo = cross_validate(
         pipeline_ridge,
         X_dev,
@@ -306,15 +376,18 @@ def validar_en_desarrollo(
         return_train_score=False,
     )
 
-    # Recuperamos el MAE en positivo (kWh)
+    # Cambia el signo de las puntuaciones para mostrar el MAE como error positivo en kWh.
     mae_base = -res_base["test_score"]
     mae_modelo = -res_modelo["test_score"]
 
+    # Imprime el error de cada bloque; la mejora es baseline menos Ridge.
+    # Un número positivo significa que Ridge tuvo menos error que el baseline.
     print("\nResultados por pliegue (MAE en kWh, menor es mejor):")
     for i, (mb, mm) in enumerate(zip(mae_base, mae_modelo), start=1):
         mejora = mb - mm
         print(f"  Pliegue {i}: Baseline = {mb:.2f} kWh | Ridge = {mm:.2f} kWh | Mejora = {mejora:+.2f} kWh")
 
+    # Resume la media, desviación típica y rango de errores entre pliegues.
     print("\nResumen de validación:")
     print(
         f"  * Baseline (Dummy median): media = {mae_base.mean():.2f} kWh | "
@@ -325,6 +398,7 @@ def validar_en_desarrollo(
         f"std (ddof=0) = {mae_modelo.std():.2f} kWh | rango = [{mae_modelo.min():.2f}, {mae_modelo.max():.2f}]"
     )
 
+    # Devuelve los errores para que puedan usarse más adelante si hace falta.
     return {"baseline": mae_base, "ridge": mae_modelo}
 
 
@@ -333,17 +407,27 @@ def validar_en_desarrollo(
 # ---------------------------------------------------------------------
 
 def main() -> None:
+    # Carga y revisa el CSV antes de hacer cualquier evaluación.
     df = cargar_y_auditar(CSV_POR_DEFECTO)
+    # Comprueba que todas las columnas estén clasificadas como entrada o exclusión.
     verificar_auditoria_columnas()
+    # Aparta el periodo final de prueba y conserva para el trabajo solo desarrollo.
     df_desarrollo, df_test = reservar_test(df, FECHA_CORTE_TEST)
 
+    # Prepara X (entradas) e y (objetivo) de desarrollo; aún no prepara ni usa test.
     X_dev = df_desarrollo[COLUMNAS_ENTRADAS]
     y_dev = df_desarrollo[COLUMNA_OBJETIVO]
+    # Informa de las dimensiones para confirmar el tamaño de las matrices de desarrollo.
     print(f"\nMatrices de desarrollo listas -> X_dev: {X_dev.shape} | y_dev: {y_dev.shape}")
 
+    # Ejecuta la comparación entre baseline y Ridge usando validación temporal.
     validar_en_desarrollo(df_desarrollo, n_splits=N_PLIEGUES_VALIDACION)
+    # Deja constancia de que el conjunto de prueba no se ha evaluado.
     print("\nConjunto test protegido en memoria sin explorar.")
 
 
+# Esta condición hace que main se ejecute al lanzar este archivo directamente,
+# pero no cuando otro archivo lo importa como módulo.
 if __name__ == "__main__":
+    # Arranca el flujo completo del experimento.
     main()
