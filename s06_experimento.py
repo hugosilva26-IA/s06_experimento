@@ -30,6 +30,8 @@ from sklearn.pipeline import Pipeline
 # StandardScaler centra y escala valores numéricos.
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
 
+from sklearn.metrics import mean_absolute_error
+
 
 # ---------------------------------------------------------------------
 # 1. CONFIGURACIÓN Y METADATOS DEL ALCANCE DEL EXPERIMENTO
@@ -401,6 +403,62 @@ def validar_en_desarrollo(
     # Devuelve los errores para que puedan usarse más adelante si hace falta.
     return {"baseline": mae_base, "ridge": mae_modelo}
 
+# ---------------------------------------------------------------------
+# 6. CIERRE DE DECISIONES Y CONSULTA ÚNICA DEL CONJUNTO DE PRUEBA (TEST)
+# ---------------------------------------------------------------------
+
+def evaluar_test_final(
+    df_desarrollo: pd.DataFrame,
+    df_test: pd.DataFrame,
+    mae_val_ridge: np.ndarray,
+) -> dict[str, float]:
+    # Separamos X e y con exactamente las mismas columnas congeladas en desarrollo
+    X_dev = df_desarrollo[COLUMNAS_ENTRADAS]
+    y_dev = df_desarrollo[COLUMNA_OBJETIVO]
+
+    X_test = df_test[COLUMNAS_ENTRADAS]
+    y_test = df_test[COLUMNA_OBJETIVO]
+
+    # Pipelines limpios ajustados desde cero con todo desarrollo (sin tocar test)
+    pipeline_baseline_final = Pipeline(
+        steps=[
+            ("preprocesador", construir_preprocesador()),
+            ("modelo", DummyRegressor(strategy="median")),
+        ]
+    )
+    pipeline_ridge_final = Pipeline(
+        steps=[
+            ("preprocesador", construir_preprocesador()),
+            ("modelo", Ridge(alpha=1.0)),
+        ]
+    )
+
+    pipeline_baseline_final.fit(X_dev, y_dev)
+    pipeline_ridge_final.fit(X_dev, y_dev)
+
+    # Consulta única sobre test
+    pred_base_test = pipeline_baseline_final.predict(X_test)
+    pred_ridge_test = pipeline_ridge_final.predict(X_test)
+
+    mae_test_base = float(mean_absolute_error(y_test, pred_base_test))
+    mae_test_ridge = float(mean_absolute_error(y_test, pred_ridge_test))
+    mejora_test = mae_test_base - mae_test_ridge
+
+    print("\n=== 6. CONSULTA FINAL ÚNICA SOBRE TEST (2025-10-01 a 2025-12-31) ===")
+    print("Estado del flujo: decisiones congeladas; sin reajustes posteriores.")
+    print(f"  * Baseline (Dummy median) en test: {mae_test_base:.2f} kWh")
+    print(f"  * Modelo (Ridge alpha=1.0) en test: {mae_test_ridge:.2f} kWh")
+    print(f"  * Mejora frente al baseline en test: {mejora_test:+.2f} kWh")
+    print(
+        f"  * Referencia validación (Ridge): media = {mae_val_ridge.mean():.2f} kWh | "
+        f"rango = [{mae_val_ridge.min():.2f}, {mae_val_ridge.max():.2f}] kWh"
+    )
+
+    return {
+        "mae_test_baseline": mae_test_base,
+        "mae_test_ridge": mae_test_ridge,
+    }
+
 
 # ---------------------------------------------------------------------
 # EJECUCIÓN PRINCIPAL
@@ -420,10 +478,20 @@ def main() -> None:
     # Informa de las dimensiones para confirmar el tamaño de las matrices de desarrollo.
     print(f"\nMatrices de desarrollo listas -> X_dev: {X_dev.shape} | y_dev: {y_dev.shape}")
 
-    # Ejecuta la comparación entre baseline y Ridge usando validación temporal.
-    validar_en_desarrollo(df_desarrollo, n_splits=N_PLIEGUES_VALIDACION)
-    # Deja constancia de que el conjunto de prueba no se ha evaluado.
-    print("\nConjunto test protegido en memoria sin explorar.")
+    # ---------------------------------------------------------------------
+    # BLOQUE DESARROLLO
+    # ---------------------------------------------------------------------
+    # # Ejecuta la comparación entre baseline y Ridge usando validación temporal.
+    # validar_en_desarrollo(df_desarrollo, n_splits=N_PLIEGUES_VALIDACION)
+    # # Deja constancia de que el conjunto de prueba no se ha evaluado.
+    # print("\nConjunto test protegido en memoria sin explorar.")
+
+    # ---------------------------------------------------------------------
+    # BLOQUE TEST
+    # ---------------------------------------------------------------------
+
+    resultados_val = validar_en_desarrollo(df_desarrollo, n_splits=N_PLIEGUES_VALIDACION)
+    evaluar_test_final(df_desarrollo, df_test, resultados_val["ridge"])
 
 
 # Esta condición hace que main se ejecute al lanzar este archivo directamente,
