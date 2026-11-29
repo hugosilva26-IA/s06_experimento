@@ -221,7 +221,7 @@ def reservar_test(df: pd.DataFrame, fecha_corte: str) -> tuple[pd.DataFrame, pd.
 # ---------------------------------------------------------------------
 
 def construir_preprocesador() -> ColumnTransformer:
-    # Separa las entradas numéricas para aplicarles imputación y escalado.
+    # Agrupa las columnas numéricas. Este grupo recibirá mediana, indicador de ausencia y escalado.
     cols_numericas = [
         "superficie_m2",
         "ocupacion_prevista_pct",
@@ -229,62 +229,74 @@ def construir_preprocesador() -> ColumnTransformer:
         "temp_prevista_min",
         "consumo_hace_7_dias_kwh",
     ]
-    # Categorías sin orden: sus valores no significan que uno sea mayor que otro.
+    # Estas categorías no tienen un orden: por ejemplo, un edificio no es “mayor” que otro.
     cols_nominales = ["id_edificio", "dia_semana", "tipo_edificio"]
-    # Categoría con orden natural definido, de A a G.
+    # La certificación sí tiene un orden conocido: A es mejor que B, y así sucesivamente hasta G.
     cols_ordinales = ["certificacion_energetica"]
-    # Variable de dos opciones que se tratará como indicador.
+    # festivo representa una categoría de dos opciones (festivo/no festivo).
     cols_binarias = ["festivo"]
 
-    # Para cada variable numérica, rellena ausencias con la mediana y deja una marca
-    # que indica si el valor original estaba ausente; luego estandariza la columna.
+    # Define el tratamiento de las variables numéricas, en el orden en que se aplicará.
     pipe_numerico = Pipeline(
         steps=[
+            # Sustituye cada valor ausente por la mediana de esa columna,
+            # calculada solo con las filas de entrenamiento del pliegue actual.
             ("imputador", SimpleImputer(strategy="median", add_indicator=True)),
+            # Centra los valores alrededor de 0 y los ajusta a una escala comparable.
             ("escalador", StandardScaler()),
         ]
     )
 
-    # Rellena categorías ausentes con una etiqueta y crea una columna por categoría.
-    # Si en validación aparece una categoría nueva, la ignora en vez de fallar.
+    # Define el tratamiento de las categorías que no tienen un orden natural.
     pipe_nominal = Pipeline(
         steps=[
+            # En vez de perder filas, identifica los valores ausentes con esta etiqueta.
             ("imputador", SimpleImputer(strategy="constant", fill_value="No registrado")),
+            # Crea una columna 0/1 por categoría; categorías nuevas en validación se ignoran.
             ("codificador", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
         ]
     )
 
-    # Para la certificación, conserva el orden A < B < ... < G.
-    # Los valores ausentes se etiquetan y cualquier categoría desconocida recibe -1.
-    # Después se escalan los números resultantes.
+    # Define el tratamiento de la certificación, que sí tiene un orden de A a G.
     pipe_ordinal = Pipeline(
         steps=[
+            # Rellena certificaciones vacías con una etiqueta explícita.
             ("imputador", SimpleImputer(strategy="constant", fill_value="Desconocida")),
             (
                 "codificador",
                 OrdinalEncoder(
+                    # Fija la correspondencia: A=0, B=1, ..., G=6.
                     categories=[["A", "B", "C", "D", "E", "F", "G"]],
+                    # Si llega una categoría que no está en esa lista, no da error.
                     handle_unknown="use_encoded_value",
+                    # La representa con -1 para distinguirla de A-G.
                     unknown_value=-1,
                 ),
             ),
+            # Escala los códigos numéricos para que tengan una magnitud comparable.
             ("escalador", StandardScaler()),
         ]
     )
 
-    # Completa festivo con la opción que más aparece en los datos de entrenamiento.
+    # Define el tratamiento de festivo; al ser 0/1 o una categoría binaria,
+    # solo se necesita completar los valores ausentes.
     pipe_binario = Pipeline(
         steps=[
+            # Sustituye un dato vacío por la opción más frecuente en entrenamiento.
             ("imputador", SimpleImputer(strategy="most_frequent")),
         ]
     )
 
-    # Agrupa los cuatro tratamientos y los aplica solo a sus columnas indicadas.
+    # Combina los tratamientos anteriores en un único preprocesador.
     return ColumnTransformer(
         transformers=[
+            # Aplica el pipeline numérico exclusivamente a estas columnas.
             ("numericas", pipe_numerico, cols_numericas),
+            # Aplica one-hot a edificio, día de semana y tipo de edificio.
             ("nominales", pipe_nominal, cols_nominales),
+            # Aplica la codificación ordenada a la certificación energética.
             ("ordinal", pipe_ordinal, cols_ordinales),
+            # Imputa la columna festivo sin cambiar su representación.
             ("binarias", pipe_binario, cols_binarias),
         ],
         # Descarta cualquier columna que no figure en uno de los grupos anteriores.
@@ -407,43 +419,62 @@ def validar_en_desarrollo(
 # 6. CIERRE DE DECISIONES Y CONSULTA ÚNICA DEL CONJUNTO DE PRUEBA (TEST)
 # ---------------------------------------------------------------------
 
+# Esta función hace la evaluación final: entrena los dos pipelines con todo desarrollo
+# y calcula una sola vez sus errores en el periodo de test que se había reservado.
 def evaluar_test_final(
+    # Datos anteriores a la fecha de corte; se usan para ajustar el preprocesamiento y los modelos.
     df_desarrollo: pd.DataFrame,
+    # Datos desde la fecha de corte en adelante; se usan únicamente para la evaluación final.
     df_test: pd.DataFrame,
+    # Errores Ridge obtenidos antes en validación temporal, para dar contexto al resultado final.
     mae_val_ridge: np.ndarray,
 ) -> dict[str, float]:
-    # Separamos X e y con exactamente las mismas columnas congeladas en desarrollo
+    # X_dev son las entradas del conjunto de desarrollo, con las columnas ya seleccionadas.
     X_dev = df_desarrollo[COLUMNAS_ENTRADAS]
+    # y_dev contiene los consumos reales que el modelo aprenderá a predecir.
     y_dev = df_desarrollo[COLUMNA_OBJETIVO]
 
+    # X_test contiene las mismas entradas, pero para el periodo reservado.
     X_test = df_test[COLUMNAS_ENTRADAS]
+    # y_test son los consumos reales del periodo reservado; se compararán con las predicciones.
     y_test = df_test[COLUMNA_OBJETIVO]
 
-    # Pipelines limpios ajustados desde cero con todo desarrollo (sin tocar test)
+    # Crea un pipeline nuevo para el baseline; todavía no se ha ajustado con ningún dato.
     pipeline_baseline_final = Pipeline(
         steps=[
+            # Al ajustarse, este paso aprende imputaciones/codificaciones solo de desarrollo.
             ("preprocesador", construir_preprocesador()),
+            # El baseline predice siempre la mediana de consumos de su conjunto de ajuste.
             ("modelo", DummyRegressor(strategy="median")),
         ]
     )
+    # Crea otro pipeline nuevo para Ridge, usando la misma preparación de variables.
     pipeline_ridge_final = Pipeline(
         steps=[
+            # Cada transformación se aprende de desarrollo cuando se llama a fit.
             ("preprocesador", construir_preprocesador()),
+            # Regresión Ridge limita coeficientes para reducir el sobreajuste.
             ("modelo", Ridge(alpha=1.0)),
         ]
     )
 
+    # Ajusta ambos pipelines con todos los datos de desarrollo.
+    # El conjunto test no interviene en este aprendizaje.
     pipeline_baseline_final.fit(X_dev, y_dev)
     pipeline_ridge_final.fit(X_dev, y_dev)
 
-    # Consulta única sobre test
+    # Genera las predicciones sobre test. Esta es la consulta final del conjunto reservado.
     pred_base_test = pipeline_baseline_final.predict(X_test)
     pred_ridge_test = pipeline_ridge_final.predict(X_test)
 
+    # Calcula el error absoluto medio: promedio de cuánto se alejan las predicciones reales,
+    # expresado en kWh. float convierte el resultado de NumPy en un número estándar de Python.
     mae_test_base = float(mean_absolute_error(y_test, pred_base_test))
     mae_test_ridge = float(mean_absolute_error(y_test, pred_ridge_test))
+    # Cuánto mejora Ridge respecto al baseline; positivo significa que Ridge tuvo menos error.
     mejora_test = mae_test_base - mae_test_ridge
 
+    # Muestra los resultados finales y recuerda que no se deben reajustar decisiones al verlos.
     print("\n=== 6. CONSULTA FINAL ÚNICA SOBRE TEST (2025-10-01 a 2025-12-31) ===")
     print("Estado del flujo: decisiones congeladas; sin reajustes posteriores.")
     print(f"  * Baseline (Dummy median) en test: {mae_test_base:.2f} kWh")
@@ -454,6 +485,7 @@ def evaluar_test_final(
         f"rango = [{mae_val_ridge.min():.2f}, {mae_val_ridge.max():.2f}] kWh"
     )
 
+    # Devuelve las métricas finales por si otra parte del programa quiere guardarlas o usarlas.
     return {
         "mae_test_baseline": mae_test_base,
         "mae_test_ridge": mae_test_ridge,
