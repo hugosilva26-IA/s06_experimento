@@ -29,7 +29,6 @@ from sklearn.pipeline import Pipeline
 # OrdinalEncoder transforma categorías ordenadas en números.
 # StandardScaler centra y escala valores numéricos.
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
-
 from sklearn.metrics import mean_absolute_error
 
 
@@ -37,6 +36,8 @@ from sklearn.metrics import mean_absolute_error
 # 1. CONFIGURACIÓN Y METADATOS DEL ALCANCE DEL EXPERIMENTO
 # ---------------------------------------------------------------------
 
+# Semilla fija para garantizar reproducibilidad en cualquier operación aleatoria.
+RANDOM_STATE = 42
 # Carpeta donde vive este archivo .py.
 CARPETA_SCRIPT = Path(__file__).resolve().parent
 # Si no se indica otra ruta, se busca el CSV junto al script.
@@ -151,7 +152,7 @@ EXCLUSIONES_CON_MOTIVO = {
     "referencia_catastral": "Identificador catastral redundante con id_edificio e innecesario para generalizar.",
     "id_registro": "Identificador técnico de consolidación de fila sin señal predictiva.",
     "fecha": "Variable de control temporal para ordenar y particionar (no entra como texto crudo al estimador).",
-    "consumo_dia_anterior_kwh" : "Variable que choca y supera el límite de hora diario a las 20:00",
+    "consumo_dia_anterior_kwh": "Variable que choca y supera el límite de hora diario a las 20:00.",
 }
 
 # Variables que sí se entregarán al modelo como información de entrada (X).
@@ -341,7 +342,7 @@ def validar_en_desarrollo(
     # Construye los índices para validar siempre con fechas posteriores al entrenamiento.
     pliegues = generar_pliegues_temporales(df_desarrollo, n_splits=n_splits)
 
-    # Muestra el intervalo temporal y número de filas de cada bloque.
+    # Muestra el intervalo temporal y número de filas de entrenamiento de cada bloque.
     print(f"\n=== 5. VALIDACIÓN TEMPORAL EN DESARROLLO ({n_splits} BLOQUES CRECIENTES) ===")
     for i, (idx_tr, idx_va) in enumerate(pliegues, start=1):
         f_tr_ini = df_desarrollo.loc[idx_tr, COLUMNA_TEMPORAL].min().date()
@@ -394,26 +395,48 @@ def validar_en_desarrollo(
     mae_base = -res_base["test_score"]
     mae_modelo = -res_modelo["test_score"]
 
-    # Imprime el error de cada bloque; la mejora es baseline menos Ridge.
-    # Un número positivo significa que Ridge tuvo menos error que el baseline.
-    print("\nResultados por pliegue (MAE en kWh, menor es mejor):")
-    for i, (mb, mm) in enumerate(zip(mae_base, mae_modelo), start=1):
+    # Imprime una tabla con nombres claros de columna para comparar ambos modelos por pliegue.
+    print("\nTabla comparativa de validación (error medio MAE en kWh; menor es mejor):")
+    encabezado = (
+        f"{'Pliegue':<9} | {'Periodo validación':<24} | {'Filas train':>11} | "
+        f"{'MAE Baseline (Mediana)':>22} | {'MAE Modelo Ridge':>16} | {'Reducción error':>20}"
+    )
+    print(encabezado)
+    print("-" * len(encabezado))
+
+    for i, ((idx_tr, idx_va), mb, mm) in enumerate(zip(pliegues, mae_base, mae_modelo), start=1):
+        f_va_ini = df_desarrollo.loc[idx_va, COLUMNA_TEMPORAL].min().date()
+        f_va_fin = df_desarrollo.loc[idx_va, COLUMNA_TEMPORAL].max().date()
+        periodo = f"{f_va_ini} a {f_va_fin}"
         mejora = mb - mm
-        print(f"  Pliegue {i}: Baseline = {mb:.2f} kWh | Ridge = {mm:.2f} kWh | Mejora = {mejora:+.2f} kWh")
+        pct_mejora = (mejora / mb) * 100
+        print(
+            f"{f'Pliegue {i}':<9} | {periodo:<24} | {len(idx_tr):>11,} | "
+            f"{mb:>18.2f} kWh | {mm:>12.2f} kWh | {mejora:>+9.2f} kWh ({pct_mejora:4.1f}%)"
+        )
+
+    print("-" * len(encabezado))
+    mejora_media = mae_base.mean() - mae_modelo.mean()
+    pct_media = (mejora_media / mae_base.mean()) * 100
+    print(
+        f"{'Media':<9} | {'Promedio 5 pliegues':<24} | {'—':>11} | "
+        f"{mae_base.mean():>18.2f} kWh | {mae_modelo.mean():>12.2f} kWh | {mejora_media:>+9.2f} kWh ({pct_media:4.1f}%)"
+    )
 
     # Resume la media, desviación típica y rango de errores entre pliegues.
-    print("\nResumen de validación:")
+    print("\nResumen de dispersión en validación:")
     print(
-        f"  * Baseline (Dummy median): media = {mae_base.mean():.2f} kWh | "
+        f"  * MAE Baseline (DummyRegressor - mediana): media = {mae_base.mean():.2f} kWh | "
         f"std (ddof=0) = {mae_base.std():.2f} kWh | rango = [{mae_base.min():.2f}, {mae_base.max():.2f}]"
     )
     print(
-        f"  * Modelo (Ridge alpha=1.0): media = {mae_modelo.mean():.2f} kWh | "
+        f"  * MAE Modelo Ridge (alpha=1.0):            media = {mae_modelo.mean():.2f} kWh | "
         f"std (ddof=0) = {mae_modelo.std():.2f} kWh | rango = [{mae_modelo.min():.2f}, {mae_modelo.max():.2f}]"
     )
 
     # Devuelve los errores para que puedan usarse más adelante si hace falta.
     return {"baseline": mae_base, "ridge": mae_modelo}
+
 
 # ---------------------------------------------------------------------
 # 6. CIERRE DE DECISIONES Y CONSULTA ÚNICA DEL CONJUNTO DE PRUEBA (TEST)
@@ -473,15 +496,16 @@ def evaluar_test_final(
     mae_test_ridge = float(mean_absolute_error(y_test, pred_ridge_test))
     # Cuánto mejora Ridge respecto al baseline; positivo significa que Ridge tuvo menos error.
     mejora_test = mae_test_base - mae_test_ridge
+    pct_test = (mejora_test / mae_test_base) * 100
 
     # Muestra los resultados finales y recuerda que no se deben reajustar decisiones al verlos.
     print("\n=== 6. CONSULTA FINAL ÚNICA SOBRE TEST (2025-10-01 a 2025-12-31) ===")
     print("Estado del flujo: decisiones congeladas; sin reajustes posteriores.")
-    print(f"  * Baseline (Dummy median) en test: {mae_test_base:.2f} kWh")
-    print(f"  * Modelo (Ridge alpha=1.0) en test: {mae_test_ridge:.2f} kWh")
-    print(f"  * Mejora frente al baseline en test: {mejora_test:+.2f} kWh")
+    print(f"  * MAE Baseline (DummyRegressor - mediana) en test: {mae_test_base:.2f} kWh")
+    print(f"  * MAE Modelo Ridge (alpha=1.0) en test:            {mae_test_ridge:.2f} kWh")
+    print(f"  * Reducción de error frente al baseline en test:   {mejora_test:+.2f} kWh ({pct_test:.1f}%)")
     print(
-        f"  * Referencia validación (Ridge): media = {mae_val_ridge.mean():.2f} kWh | "
+        f"  * Referencia validación (Modelo Ridge):            media = {mae_val_ridge.mean():.2f} kWh | "
         f"rango = [{mae_val_ridge.min():.2f}, {mae_val_ridge.max():.2f}] kWh"
     )
 
@@ -510,19 +534,9 @@ def main() -> None:
     # Informa de las dimensiones para confirmar el tamaño de las matrices de desarrollo.
     print(f"\nMatrices de desarrollo listas -> X_dev: {X_dev.shape} | y_dev: {y_dev.shape}")
 
-    # ---------------------------------------------------------------------
-    # BLOQUE DESARROLLO
-    # ---------------------------------------------------------------------
-    # # Ejecuta la comparación entre baseline y Ridge usando validación temporal.
-    # validar_en_desarrollo(df_desarrollo, n_splits=N_PLIEGUES_VALIDACION)
-    # # Deja constancia de que el conjunto de prueba no se ha evaluado.
-    # print("\nConjunto test protegido en memoria sin explorar.")
-
-    # ---------------------------------------------------------------------
-    # BLOQUE TEST
-    # ---------------------------------------------------------------------
-
+    # Ejecuta la comparación entre baseline y Ridge usando validación temporal.
     resultados_val = validar_en_desarrollo(df_desarrollo, n_splits=N_PLIEGUES_VALIDACION)
+    # Consulta el conjunto de prueba una única vez al cierre.
     evaluar_test_final(df_desarrollo, df_test, resultados_val["ridge"])
 
 
